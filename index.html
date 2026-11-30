@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>TraceAR</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font:15px -apple-system,system-ui,sans-serif;color:#fff;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  #stage{position:fixed;inset:0;touch-action:none}
+  video,#ref,#draw{position:absolute;left:0;top:0}
+  video{width:100%;height:100%;object-fit:cover}
+  #ref{transform-origin:0 0;max-width:none;pointer-events:none;will-change:transform}
+  #draw{width:100%;height:100%}
+  #bar{position:fixed;left:0;right:0;bottom:0;padding:10px 12px calc(10px + env(safe-area-inset-bottom));
+    background:rgba(0,0,0,.65);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+    display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:center}
+  button,label.btn{background:#333;color:#fff;border:0;border-radius:10px;padding:10px 14px;font:inherit}
+  button.on{background:#0a84ff}
+  input[type=range]{width:90px}
+  input[type=color]{width:40px;height:36px;border:0;padding:0;background:none}
+  #msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:30px;
+    background:#000;z-index:9}
+  #msg.hide{display:none}
+</style>
+</head>
+<body>
+<div id="msg"><div>
+  <h2>TraceAR</h2>
+  <p>Pick a picture, line it up over the live camera view, then trace it onto paper — or draw right on screen.</p>
+  <p><button id="start" class="on" style="font-size:18px;padding:14px 28px">Start camera</button></p>
+  <p id="err" style="color:#ff6b6b"></p>
+</div></div>
+
+<div id="stage">
+  <video id="cam" playsinline muted autoplay></video>
+  <img id="ref" alt="">
+  <canvas id="draw"></canvas>
+</div>
+
+<div id="bar">
+  <label class="btn">Image<input id="file" type="file" accept="image/*" hidden></label>
+  <button id="mode">Mode: Move</button>
+  <label>Opacity <input id="op" type="range" min="0.05" max="1" step="0.05" value="0.5"></label>
+  <input id="col" type="color" value="#ff3b30">
+  <label>Size <input id="sz" type="range" min="1" max="30" value="4"></label>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <button id="flip">Flip cam</button>
+  <button id="shot">Save</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const cam = $('cam'), ref = $('ref'), cv = $('draw'), ctx = cv.getContext('2d'), stage = $('stage');
+let facing = 'environment', stream, mode = 'move';
+const T = {x: 0, y: 0, s: 1, r: 0};           // reference image transform
+const strokes = [];                            // [{c,w,p:[[x,y],..]}]
+
+// ---- camera (needs HTTPS) ----
+async function startCam() {
+  try {
+    stream?.getTracks().forEach(t => t.stop());
+    stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: facing}, audio: false});
+    cam.srcObject = stream; await cam.play();
+    $('msg').classList.add('hide');
+  } catch (e) { $('err').textContent = 'Camera error: ' + e.message + (isSecureContext ? '' : ' (page must be served over HTTPS)'); }
+}
+$('start').onclick = startCam;
+$('flip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCam(); };
+
+// ---- reference image ----
+function applyT() { ref.style.transform = `translate(${T.x}px,${T.y}px) rotate(${T.r}rad) scale(${T.s})`; }
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  ref.onload = () => { const k = Math.min(innerWidth / ref.naturalWidth, innerHeight / ref.naturalHeight) * .8;
+    Object.assign(T, {s: k, r: 0, x: (innerWidth - ref.naturalWidth * k) / 2, y: (innerHeight - ref.naturalHeight * k) / 2}); applyT(); };
+  ref.src = URL.createObjectURL(f);
+};
+$('op').oninput = e => ref.style.opacity = e.target.value;
+ref.style.opacity = .5;
+
+// ---- canvas ----
+function size() { const d = devicePixelRatio || 1; cv.width = innerWidth * d; cv.height = innerHeight * d; redraw(); }
+function redraw() {
+  const d = devicePixelRatio || 1; ctx.setTransform(d, 0, 0, d, 0, 0); ctx.clearRect(0, 0, innerWidth, innerHeight);
+  ctx.lineCap = ctx.lineJoin = 'round';
+  for (const s of strokes) { ctx.strokeStyle = s.c; ctx.lineWidth = s.w; ctx.beginPath();
+    s.p.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+    if (s.p.length === 1) ctx.lineTo(s.p[0][0] + .01, s.p[0][1]); ctx.stroke(); }
+}
+addEventListener('resize', size); size();
+
+// ---- gestures: draw w/ 1 finger, or move/scale/rotate image ----
+const ptrs = new Map(); let cur = null, prev = null;
+function two() { const [a, b] = [...ptrs.values()];
+  return {cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y), a: Math.atan2(b.y - a.y, b.x - a.x)}; }
+stage.onpointerdown = e => {
+  stage.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, {x: e.clientX, y: e.clientY});
+  if (ptrs.size === 2) { if (cur) { strokes.pop(); cur = null; redraw(); } prev = two(); }       // 2nd finger cancels stray stroke
+  else if (mode === 'draw') { cur = {c: $('col').value, w: +$('sz').value, p: [[e.clientX, e.clientY]]}; strokes.push(cur); redraw(); }
+  else prev = {x: e.clientX, y: e.clientY};
+};
+stage.onpointermove = e => {
+  const p = ptrs.get(e.pointerId); if (!p) return;
+  const ox = p.x, oy = p.y; p.x = e.clientX; p.y = e.clientY;
+  if (ptrs.size === 2 && prev && prev.d) {                    // pinch/rotate/pan image (works in both modes)
+    const n = two(), k = n.d / prev.d, da = n.a - prev.a;
+    // transform about the gesture midpoint
+    const dx = prev.cx - T.x, dy = prev.cy - T.y, c = Math.cos(da), s = Math.sin(da);
+    T.x = n.cx - k * (dx * c - dy * s); T.y = n.cy - k * (dx * s + dy * c); T.s *= k; T.r += da; prev = n; applyT();
+  } else if (ptrs.size === 1) {
+    if (mode === 'draw' && cur) { cur.p.push([e.clientX, e.clientY]); redraw(); }
+    else if (mode === 'move' && prev) { T.x += e.clientX - ox; T.y += e.clientY - oy; applyT(); }
+  }
+};
+const up = e => { ptrs.delete(e.pointerId); cur = null; prev = ptrs.size === 1 ? {x: [...ptrs.values()][0].x, y: [...ptrs.values()][0].y} : null; };
+stage.onpointerup = stage.onpointercancel = up;
+
+// ---- toolbar ----
+$('mode').onclick = e => { mode = mode === 'move' ? 'draw' : 'move'; e.target.textContent = 'Mode: ' + (mode === 'move' ? 'Move' : 'Draw'); e.target.classList.toggle('on', mode === 'draw'); };
+$('undo').onclick = () => { strokes.pop(); redraw(); };
+$('clear').onclick = () => { strokes.length = 0; redraw(); };
+$('shot').onclick = () => {                                   // composite camera + image + drawing
+  const W = innerWidth, H = innerHeight, o = document.createElement('canvas'); o.width = W * 2; o.height = H * 2;
+  const g = o.getContext('2d'); g.scale(2, 2);
+  const vw = cam.videoWidth, vh = cam.videoHeight, k = Math.max(W / vw, H / vh);   // object-fit: cover
+  g.drawImage(cam, (W - vw * k) / 2, (H - vh * k) / 2, vw * k, vh * k);
+  if (ref.src) { g.save(); g.globalAlpha = ref.style.opacity; g.translate(T.x, T.y); g.rotate(T.r); g.scale(T.s, T.s); g.drawImage(ref, 0, 0); g.restore(); }
+  g.drawImage(cv, 0, 0, W, H);
+  o.toBlob(b => { const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'trace.png'; a.click(); });
+};
+</script>
+</body>
+</html>
